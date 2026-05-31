@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from "react";
-import { flushSync } from "react-dom";
 
 type Mode = "normal" | "insert" | "command" | "visual";
 
@@ -11,156 +10,130 @@ interface CursorPos {
 }
 
 interface VimTerminalProps {
-  onExplainDelta?: (delta: string) => void;
-  onExplainStart?: () => void;
-  onExplainDone?: () => void;
-  onToolCall?: (tool: string, args: Record<string, unknown>) => void;
+  lines: string[];
+  onLinesChange: (lines: string[]) => void;
+  path: string | null;
+  locked?: boolean;
+  onAiCommand?: (prompt: string) => void;
+  active?: boolean;
+  onModeChange?: (mode: string) => void;
+  onCommandLineChange?: (text: string) => void;
+  paneActive?: boolean;
 }
 
-export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainDone, onToolCall }: VimTerminalProps) {
-  const [lines, setLines] = useState<string[]>([""]);
+export default function VimTerminal({
+  lines,
+  onLinesChange,
+  path,
+  locked = false,
+  onAiCommand,
+  active = true,
+  onModeChange,
+  onCommandLineChange,
+  paneActive = true,
+}: VimTerminalProps) {
   const [cursor, setCursor] = useState<CursorPos>({ row: 0, col: 0 });
   const [mode, setMode] = useState<Mode>("normal");
   const [commandBuffer, setCommandBuffer] = useState("");
   const [statusMessage, setStatusMessage] = useState("");
   const [visualStart, setVisualStart] = useState<CursorPos | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
-  const [agentLoading, setAgentLoading] = useState(false);
+  const [viewTop, setViewTop] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const ROWS = 24;
+  const COLS = 80;
+  const VISIBLE = ROWS - 1;
+
+  // Refs hold the LATEST in-flight values so rapid keystrokes don't read
+  // stale state between parent re-renders (parent setState is async).
   const linesRef = useRef<string[]>(lines);
   linesRef.current = lines;
   const cursorRef = useRef<CursorPos>(cursor);
   cursorRef.current = cursor;
-  const ROWS = 24;
-  const COLS = 80;
 
-  const callAgent = useCallback(
-    async (prompt: string) => {
-      setAgentLoading(true);
-      setStatusMessage("Agent thinking...");
-      onExplainStart?.();
-
-      let currentMode: "insert" | "overwrite" | null = null;
-      let currentLineStart = 0; // adjusted 0-based index
-      const linesWrittenRef = { current: 0 };
-      // Track inserts so we can offset subsequent write_code calls
-      const completedInserts: { at: number; count: number }[] = [];
-
-      try {
-        const res = await fetch("/api/agent", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prompt,
-            buffer: linesRef.current,
-            cursor_line: cursorRef.current.row + 1,
-          }),
-        });
-
-        const reader = res.body!.getReader();
-        const decoder = new TextDecoder();
-        let sseBuffer = "";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          sseBuffer += decoder.decode(value, { stream: true });
-          const parts = sseBuffer.split("\n\n");
-          sseBuffer = parts.pop()!;
-
-          for (const part of parts) {
-            const eventMatch = part.match(/^event:\s*(.+)$/m);
-            const dataMatch = part.match(/^data:\s*(.+)$/m);
-            if (!eventMatch || !dataMatch) continue;
-
-            const eventType = eventMatch[1];
-            const data = JSON.parse(dataMatch[1]);
-
-            switch (eventType) {
-              case "meta": {
-                currentMode = data.mode;
-                // Model gives line_start based on original buffer.
-                // Offset by lines previously inserted before this position.
-                let originalIdx = (data.line_start as number) - 1;
-                let offset = 0;
-                for (const ins of completedInserts) {
-                  if (ins.at <= originalIdx) {
-                    offset += ins.count;
-                  }
-                }
-                currentLineStart = originalIdx + offset;
-                linesWrittenRef.current = 0;
-                setStatusMessage(`Agent writing (${data.mode} @ line ${data.line_start})...`);
-                break;
-              }
-              case "line": {
-                const text: string = data.text;
-                const mode_ = currentMode;
-                const base = currentLineStart;
-                flushSync(() => {
-                  setLines((prev) => {
-                    const ls = [...prev];
-                    const targetRow = base + linesWrittenRef.current;
-                    if (mode_ === "insert") {
-                      ls.splice(targetRow, 0, text);
-                    } else {
-                      if (targetRow < ls.length) {
-                        ls[targetRow] = text;
-                      } else {
-                        ls.push(text);
-                      }
-                    }
-                    linesWrittenRef.current++;
-                    return ls;
-                  });
-                });
-                break;
-              }
-              case "write_done":
-                if (currentMode === "insert") {
-                  completedInserts.push({ at: currentLineStart, count: linesWrittenRef.current });
-                }
-                currentMode = null;
-                currentLineStart = 0;
-                linesWrittenRef.current = 0;
-                break;
-              case "tool_call":
-                onToolCall?.(data.tool, data.args);
-                break;
-              case "explain_delta":
-                flushSync(() => {
-                  onExplainDelta?.(data.text);
-                });
-                break;
-              case "explain_done":
-                onExplainDone?.();
-                break;
-              case "done":
-                setStatusMessage("Agent: done");
-                break;
-              case "error":
-                setStatusMessage(`Agent error: ${data.message}`);
-                break;
-            }
-          }
-        }
-      } catch (err) {
-        setStatusMessage(`Agent error: ${err}`);
-      } finally {
-        setAgentLoading(false);
-        setTimeout(() => setStatusMessage(""), 3000);
-      }
+  const setCursorSync = useCallback(
+    (next: CursorPos | ((prev: CursorPos) => CursorPos)) => {
+      const value = typeof next === "function" ? next(cursorRef.current) : next;
+      cursorRef.current = value;
+      setCursor(value);
     },
-    []
+    [],
+  );
+
+  // Whenever the underlying file changes (path switch or external write),
+  // clamp the cursor so it stays inside the buffer.
+  useEffect(() => {
+    setCursorSync((prev) => {
+      const r = Math.min(prev.row, Math.max(0, lines.length - 1));
+      const lineLen = lines[r]?.length ?? 0;
+      const c = Math.min(prev.col, Math.max(0, lineLen - 1));
+      return { row: r, col: Math.max(0, c) };
+    });
+  }, [path, lines.length, setCursorSync]);
+
+  // Reset viewport when switching files.
+  useEffect(() => {
+    setViewTop(0);
+  }, [path]);
+
+  // Surface mode + command buffer to the parent so the global ex-line can
+  // render them like real vim's bottom row.
+  useEffect(() => {
+    onModeChange?.(mode);
+  }, [mode, onModeChange]);
+  useEffect(() => {
+    if (mode === "command") {
+      onCommandLineChange?.(`:${commandBuffer}`);
+    } else if (statusMessage) {
+      onCommandLineChange?.(statusMessage);
+    } else {
+      onCommandLineChange?.("");
+    }
+  }, [mode, commandBuffer, statusMessage, onCommandLineChange]);
+
+  // Keep cursor in view (manual editing) or follow the tail (streaming).
+  useEffect(() => {
+    if (locked) {
+      setViewTop(Math.max(0, lines.length - VISIBLE));
+      return;
+    }
+    setViewTop((prev) => {
+      if (cursor.row < prev) return cursor.row;
+      if (cursor.row >= prev + VISIBLE) return cursor.row - VISIBLE + 1;
+      return prev;
+    });
+  }, [cursor.row, lines.length, locked, VISIBLE]);
+
+  const setLinesAndCursor = useCallback(
+    (mutate: (ls: string[], cursor: CursorPos) => { ls: string[]; cursor: CursorPos }) => {
+      // Read from refs — they reflect the latest in-flight value (set
+      // synchronously below), so back-to-back keystrokes don't see stale
+      // state while parent setState is in flight.
+      const result = mutate(linesRef.current.slice(), cursorRef.current);
+      // Clamp cursor to the just-mutated buffer to defend against any handler
+      // that left r/c past the new line count or line length.
+      const r = Math.min(Math.max(0, result.cursor.row), Math.max(0, result.ls.length - 1));
+      const lineLen = result.ls[r]?.length ?? 0;
+      const maxCol = mode === "insert" ? lineLen : Math.max(0, lineLen - 1);
+      const c = Math.min(Math.max(0, result.cursor.col), maxCol);
+      const safeCursor = { row: r, col: c };
+
+      linesRef.current = result.ls;
+      cursorRef.current = safeCursor;
+      setCursor(safeCursor);
+      onLinesChange(result.ls);
+    },
+    [mode, onLinesChange],
   );
 
   const clampCol = useCallback(
-    (row: number, col: number, ls: string[]) => {
-      const maxCol = mode === "insert" ? ls[row].length : Math.max(0, ls[row].length - 1);
+    (row: number, col: number, ls: string[], modeOverride?: Mode) => {
+      const m = modeOverride ?? mode;
+      const lineLen = ls[row]?.length ?? 0;
+      const maxCol = m === "insert" ? lineLen : Math.max(0, lineLen - 1);
       return Math.min(col, maxCol);
     },
-    [mode]
+    [mode],
   );
 
   const flash = useCallback((msg: string) => {
@@ -169,17 +142,14 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
   }, []);
 
   const handleNormal = useCallback(
-    (key: string, e: KeyboardEvent) => {
-      setLines((prev) => {
-        const ls = prev.map((l) => l);
-        let r = cursor.row;
-        let c = cursor.col;
+    (key: string) => {
+      setLinesAndCursor((ls, cur) => {
+        let r = cur.row;
+        let c = cur.col;
 
-        // Handle pending operator (like d)
         if (pendingKey === "d") {
           setPendingKey(null);
           if (key === "d") {
-            // dd - delete line
             if (ls.length === 1) {
               ls[0] = "";
               r = 0;
@@ -189,27 +159,21 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
               if (r >= ls.length) r = ls.length - 1;
               c = clampCol(r, 0, ls);
             }
-            setCursor({ row: r, col: c });
-            return ls;
+            return { ls, cursor: { row: r, col: c } };
           }
           if (key === "w") {
-            // dw - delete word
             const line = ls[r];
             const before = line.slice(0, c);
             let rest = line.slice(c);
             rest = rest.replace(/^[\w]+\s*|^[^\w\s]+\s*|^\s+/, "");
             ls[r] = before + rest;
             c = clampCol(r, c, ls);
-            setCursor({ row: r, col: c });
-            return ls;
+            return { ls, cursor: { row: r, col: c } };
           }
-          // Unknown combo, ignore
-          setCursor({ row: r, col: c });
-          return ls;
+          return { ls, cursor: { row: r, col: c } };
         }
 
         switch (key) {
-          // Movement
           case "h":
           case "ArrowLeft":
             c = Math.max(0, c - 1);
@@ -272,12 +236,10 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
             c = clampCol(r, 0, ls);
             break;
           case "g":
-            // gg handled via pending, simplified: just go to top
             r = 0;
             c = clampCol(r, 0, ls);
             break;
 
-          // Insert modes
           case "i":
             setMode("insert");
             break;
@@ -306,7 +268,6 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
             c = 0;
             break;
 
-          // Editing
           case "x":
             if (ls[r].length > 0) {
               ls[r] = ls[r].slice(0, c) + ls[r].slice(c + 1);
@@ -328,13 +289,11 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
             }
             break;
 
-          // Visual mode
           case "v":
             setMode("visual");
             setVisualStart({ row: r, col: c });
             break;
 
-          // Command mode
           case ":":
             setMode("command");
             setCommandBuffer("");
@@ -344,28 +303,23 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
             break;
         }
 
-        setCursor({ row: r, col: c });
-        return ls;
+        return { ls, cursor: { row: r, col: c } };
       });
     },
-    [cursor, clampCol, pendingKey]
+    [setLinesAndCursor, clampCol, pendingKey],
   );
 
   const handleInsert = useCallback(
-    (key: string, e: KeyboardEvent) => {
+    (key: string) => {
       if (key === "Escape") {
         setMode("normal");
-        setCursor((prev) => ({
-          ...prev,
-          col: Math.max(0, prev.col - 1),
-        }));
+        setCursorSync((prev) => ({ ...prev, col: Math.max(0, prev.col - 1) }));
         return;
       }
 
-      setLines((prev) => {
-        const ls = prev.map((l) => l);
-        let r = cursor.row;
-        let c = cursor.col;
+      setLinesAndCursor((ls, cur) => {
+        let r = cur.row;
+        let c = cur.col;
 
         if (key === "Enter") {
           const before = ls[r].slice(0, c);
@@ -392,11 +346,10 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
           c++;
         }
 
-        setCursor({ row: r, col: c });
-        return ls;
+        return { ls, cursor: { row: r, col: c } };
       });
     },
-    [cursor]
+    [setLinesAndCursor],
   );
 
   const handleCommand = useCallback(
@@ -417,20 +370,22 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
       if (key === "Enter") {
         const cmd = commandBuffer.trim();
         if (cmd === "q" || cmd === "q!") {
-          setLines([""]);
-          setCursor({ row: 0, col: 0 });
+          linesRef.current = [""];
+          onLinesChange([""]);
+          setCursorSync({ row: 0, col: 0 });
           flash("Buffer cleared");
         } else if (cmd === "w") {
-          flash(`"[buffer]" ${lines.length}L written`);
+          flash(`"${path ?? "[buffer]"}" ${lines.length}L written`);
         } else if (cmd === "wq") {
-          flash(`"[buffer]" ${lines.length}L written`);
+          flash(`"${path ?? "[buffer]"}" ${lines.length}L written`);
         } else if (/^\d+$/.test(cmd)) {
           const target = Math.min(parseInt(cmd) - 1, lines.length - 1);
-          setCursor({ row: Math.max(0, target), col: 0 });
+          setCursorSync({ row: Math.max(0, target), col: 0 });
         } else if (cmd.startsWith("ai ")) {
           const prompt = cmd.slice(3).trim();
-          if (prompt) {
-            callAgent(prompt);
+          if (prompt && onAiCommand) {
+            onAiCommand(prompt);
+            flash("Sent to agent");
           } else {
             flash("Usage: :ai <prompt>");
           }
@@ -445,7 +400,7 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
         setCommandBuffer((prev) => prev + key);
       }
     },
-    [commandBuffer, lines.length, flash, callAgent]
+    [commandBuffer, lines.length, flash, onAiCommand, onLinesChange, path],
   );
 
   const handleVisual = useCallback(
@@ -456,10 +411,9 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
         return;
       }
 
-      setLines((prev) => {
-        const ls = prev.map((l) => l);
-        let r = cursor.row;
-        let c = cursor.col;
+      setLinesAndCursor((ls, cur) => {
+        let r = cur.row;
+        let c = cur.col;
 
         switch (key) {
           case "h":
@@ -497,24 +451,35 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
             break;
         }
 
-        setCursor({ row: r, col: c });
-        return ls;
+        return { ls, cursor: { row: r, col: c } };
       });
     },
-    [cursor, visualStart, clampCol]
+    [setLinesAndCursor, visualStart, clampCol],
   );
 
   useEffect(() => {
+    if (!active) return;
     const handler = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey) return;
+      // Allow typing into chat input etc.
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
       e.preventDefault();
+
+      // While locked (a sub-agent is streaming into this file) only allow
+      // command-mode operations and mode switches that don't mutate the buffer.
+      if (locked && (mode === "insert" || mode === "visual")) {
+        if (e.key === "Escape") setMode("normal");
+        return;
+      }
 
       switch (mode) {
         case "normal":
-          handleNormal(e.key, e);
+          if (locked && ["i", "I", "a", "A", "o", "O", "x", "d", "D", "J"].includes(e.key)) return;
+          handleNormal(e.key);
           break;
         case "insert":
-          handleInsert(e.key, e);
+          handleInsert(e.key);
           break;
         case "command":
           handleCommand(e.key);
@@ -527,7 +492,7 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
 
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [mode, handleNormal, handleInsert, handleCommand, handleVisual]);
+  }, [active, mode, locked, handleNormal, handleInsert, handleCommand, handleVisual]);
 
   useEffect(() => {
     containerRef.current?.focus();
@@ -555,13 +520,15 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
       const isVisual = isInVisualSelection(rowIdx, colIdx);
 
       let className = "";
-      if (isCursor) {
+      if (isCursor && paneActive) {
         className =
           mode === "insert"
-            ? "border-l border-green-400"
-            : "bg-gray-300 text-black";
+            ? "border-l border-[#c5c8c6]"
+            : "bg-[#c5c8c6] text-[#1d1f21]";
+      } else if (isCursor && !paneActive) {
+        className = "border border-[#707880]";
       } else if (isVisual) {
-        className = "bg-blue-800 text-white";
+        className = "bg-[#373b41]";
       }
 
       return (
@@ -572,64 +539,52 @@ export default function VimTerminal({ onExplainDelta, onExplainStart, onExplainD
     });
   };
 
-  const visibleLines = lines.slice(0, ROWS - 1);
-  const emptyRows = ROWS - 1 - visibleLines.length;
+  const visibleStart = Math.min(viewTop, Math.max(0, lines.length - 1));
+  const visibleLines = lines.slice(visibleStart, visibleStart + VISIBLE);
+  const emptyRows = VISIBLE - visibleLines.length;
 
-  const modeLabel =
-    mode === "insert"
-      ? "-- INSERT --"
-      : mode === "visual"
-        ? "-- VISUAL --"
-        : mode === "command"
-          ? ":" + commandBuffer
-          : "";
+  const statusBg = paneActive ? "bg-[#373b41]" : "bg-[#282a2e]";
+  const statusFg = paneActive ? "text-[#c5c8c6]" : "text-[#707880]";
 
   return (
     <div
       ref={containerRef}
       tabIndex={0}
-      className="w-[50vw] h-[50vh] bg-[#1e1e2e] border border-[#313244] rounded-lg shadow-2xl flex flex-col overflow-hidden font-mono text-sm outline-none"
+      className="w-full h-full bg-[#1d1f21] flex flex-col overflow-hidden font-mono text-sm outline-none text-[#c5c8c6]"
     >
-      {/* Editor area */}
       <div className="flex-1 overflow-hidden flex flex-col">
-        {visibleLines.map((line, i) => (
-          <div key={i} className="flex whitespace-pre leading-[1.4]">
-            <span className="w-8 text-right pr-2 text-[#585b70] select-none shrink-0">
-              {i + 1}
-            </span>
-            <span className="text-[#cdd6f4]">{renderLine(line, i)}</span>
-          </div>
-        ))}
+        {visibleLines.map((line, i) => {
+          const rowIdx = visibleStart + i;
+          return (
+            <div key={rowIdx} className="flex whitespace-pre leading-[1.4]">
+              <span className="w-10 text-right pr-2 text-[#5c6370] select-none shrink-0">
+                {rowIdx + 1}
+              </span>
+              <span>{renderLine(line, rowIdx)}</span>
+            </div>
+          );
+        })}
         {Array.from({ length: emptyRows }).map((_, i) => (
           <div key={`empty-${i}`} className="flex whitespace-pre leading-[1.4]">
-            <span className="w-8 text-right pr-2 text-[#585b70] select-none shrink-0">
+            <span className="w-10 text-right pr-2 text-[#5c6370] select-none shrink-0">
               ~
             </span>
-            <span className="text-[#585b70]"></span>
+            <span></span>
           </div>
         ))}
       </div>
 
-      {/* Status bar */}
-      <div className="h-6 bg-[#313244] text-[#a6adc8] flex items-center justify-between px-2 text-xs shrink-0">
-        <div className="flex items-center gap-2">
-          <span className={mode === "insert" ? "text-green-400 font-bold" : mode === "visual" ? "text-blue-400 font-bold" : ""}>
-            {modeLabel}
-          </span>
-          {agentLoading && (
-            <span className="text-yellow-400 animate-pulse">⟳ Agent working...</span>
-          )}
-        </div>
-        <span>
-          {statusMessage || `${cursor.row + 1},${cursor.col + 1}`}
+      {/* Per-pane status line */}
+      <div
+        className={`h-5 ${statusBg} ${statusFg} flex items-center justify-between px-2 text-xs shrink-0`}
+      >
+        <span className="truncate">
+          {path ?? "[No Name]"}
+          {locked && <span className="text-[#de935f]"> [writing]</span>}
         </span>
-      </div>
-
-      {/* Bottom info */}
-      <div className="h-5 bg-[#181825] text-[#585b70] flex items-center px-2 text-xs shrink-0">
-        {mode === "normal" && !statusMessage && (
-          <span>Type <kbd className="text-[#a6adc8]">i</kbd> to insert | <kbd className="text-[#a6adc8]">:ai &lt;prompt&gt;</kbd> for agent | <kbd className="text-[#a6adc8]">hjkl</kbd> to move</span>
-        )}
+        <span className="ml-2 shrink-0">
+          {cursor.row + 1},{cursor.col + 1}
+        </span>
       </div>
     </div>
   );

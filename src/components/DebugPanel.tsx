@@ -23,7 +23,7 @@ export default function DebugPanel({ toolCalls }: DebugPanelProps) {
   }, [toolCalls]);
 
   return (
-    <div className="w-[22vw] h-[50vh] bg-[#1e1e2e] border border-[#313244] rounded-lg shadow-2xl flex flex-col overflow-hidden font-mono text-xs">
+    <div className="w-full h-full bg-[#1e1e2e] border border-[#313244] rounded-lg shadow-2xl flex flex-col overflow-hidden font-mono text-xs">
       {/* Header */}
       <div className="h-7 bg-[#313244] text-[#a6adc8] flex items-center px-3 text-xs shrink-0 gap-2">
         <span className="text-[#f38ba8] font-bold">DEBUG</span>

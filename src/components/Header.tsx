@@ -6,9 +6,12 @@ import { usePathname } from "next/navigation";
 export default function Header() {
   const pathname = usePathname();
 
+  if (pathname.startsWith("/os")) return null;
+
   const links = [
     { href: "/", label: "Vim" },
     { href: "/sheets", label: "Sheets" },
+    { href: "/os", label: "OS" },
   ];
 
   return (

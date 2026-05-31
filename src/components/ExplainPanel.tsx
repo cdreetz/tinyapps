@@ -17,7 +17,7 @@ export default function ExplainPanel({ text, isStreaming }: ExplainPanelProps) {
   }, [text]);
 
   return (
-    <div className="w-[22vw] h-[50vh] bg-[#1e1e2e] border border-[#313244] rounded-lg shadow-2xl flex flex-col overflow-hidden font-mono text-sm">
+    <div className="w-full h-full bg-[#1e1e2e] border border-[#313244] rounded-lg shadow-2xl flex flex-col overflow-hidden font-mono text-sm">
       {/* Header */}
       <div className="h-7 bg-[#313244] text-[#a6adc8] flex items-center px-3 text-xs shrink-0 gap-2">
         <span className="text-[#cba6f7] font-bold">EXPLAIN</span>
