@@ -6,7 +6,11 @@ import { Sandbox } from "@e2b/code-interpreter";
 
 export const dynamic = "force-dynamic";
 
-const exa = new Exa(process.env.EXA_API_KEY);
+let _exa: Exa | null = null;
+function getExa(): Exa {
+  if (!_exa) _exa = new Exa(process.env.EXA_API_KEY);
+  return _exa;
+}
 
 function buildPythonPreamble(addrSheet: Record<string, string>): string {
   const sheetJson = JSON.stringify(addrSheet);
@@ -194,7 +198,7 @@ OUTPUT RULES (CRITICAL):
           query: z.string().describe("Specific search query."),
         }),
         execute: async ({ query }) => {
-          const r = await exa.searchAndContents(query, {
+          const r = await getExa().searchAndContents(query, {
             numResults: 5,
             text: { maxCharacters: 4000 },
           });
@@ -212,7 +216,7 @@ OUTPUT RULES (CRITICAL):
           url: z.string().describe("The URL to fetch."),
         }),
         execute: async ({ url }) => {
-          const r = await exa.getContents([url], {
+          const r = await getExa().getContents([url], {
             text: { maxCharacters: 20000 },
           });
           return r.results.map((item) => ({
@@ -229,7 +233,7 @@ OUTPUT RULES (CRITICAL):
           query: z.string().describe("The question to answer."),
         }),
         execute: async ({ query }) => {
-          const r = await exa.answer(query);
+          const r = await getExa().answer(query);
           return {
             answer: typeof r.answer === "string" ? r.answer : JSON.stringify(r.answer),
             citations: (r.citations ?? []).slice(0, 5).map((c) => ({
@@ -698,7 +702,7 @@ CROSS-CELL DEPENDENCIES (CRITICAL — this is how you coordinate cells in a sing
                 const blocks = await Promise.all(
                   queries.map(async (q) => {
                     try {
-                      const r = await exa.answer(q);
+                      const r = await getExa().answer(q);
                       const answer =
                         typeof r.answer === "string"
                           ? r.answer
