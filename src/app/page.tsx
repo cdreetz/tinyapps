@@ -46,6 +46,12 @@ const APPS: Record<AppId, { title: string; icon: string; w: number; h: number; x
 const ICONS: DesktopIconDef[] = [
   { id: "vim", label: "Vim", icon: "📝" },
   { id: "sheets", label: "Sheets", icon: "📊" },
+  { id: "about", label: "about.txt", icon: "📄" },
+];
+
+const START_MENU_APPS: DesktopIconDef[] = [
+  { id: "vim", label: "Vim", icon: "📝" },
+  { id: "sheets", label: "Sheets", icon: "📊" },
   { id: "rlm", label: "RLM", icon: "🧠" },
   { id: "rlm-sheets", label: "RLM Sheets", icon: "🧮" },
   { id: "about", label: "about.txt", icon: "📄" },
@@ -297,7 +303,7 @@ export default function OSPage() {
           minimized: w.minimized,
         }))}
         onTaskClick={handleTaskClick}
-        startMenuItems={ICONS.map((i) => ({ id: i.id, label: i.label, icon: i.icon }))}
+        startMenuItems={START_MENU_APPS.map((i) => ({ id: i.id, label: i.label, icon: i.icon }))}
         onStartMenuOpen={openApp}
       />
 
